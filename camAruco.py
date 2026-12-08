@@ -1,5 +1,6 @@
 """Tampilkan video webcam dan deteksi marker ArUco."""
 
+from dataclasses import dataclass
 import argparse
 import math
 import sys
@@ -33,12 +34,85 @@ CAMERA_ID = "cam_01"
 GLOBAL_OFFSET_X = 0
 GLOBAL_OFFSET_Y = 0
 MARKER_HOLD_SEC = 0.5
+HANDOFF_BIAS = 0.12
 
 ROOM_TARGETS: dict[str, tuple[int, int]] = {
     "Kamar 101": (760, 220),
     "Kamar 102": (760, 460),
     "Nurse Station": (220, 180),
 }
+
+
+@dataclass
+class MarkerDeteksi:
+    cam_index: int
+    cam_label: str
+    x: float
+    y: float
+    heading: float
+    edge_margin: float
+    timestamp: float
+    frame_height: int
+
+
+def parse_camera_source(raw: str) -> int | str:
+    return int(raw) if raw.isdigit() else raw
+
+
+def parse_offsets(raw_offsets: list[str], total_cams: int) -> list[tuple[int, int]]:
+    parsed: list[tuple[int, int]] = []
+    for item in raw_offsets:
+        parts = item.split(",")
+        if len(parts) != 2:
+            raise ValueError(f"Format offset tidak valid: '{item}' (gunakan dx,dy)")
+        parsed.append((int(parts[0].strip()), int(parts[1].strip())))
+    while len(parsed) < total_cams:
+        parsed.append((GLOBAL_OFFSET_X, GLOBAL_OFFSET_Y))
+    return parsed[:total_cams]
+
+
+def hitung_edge_margin(cx: float, cy: float, width: int, height: int) -> float:
+    if width <= 0 or height <= 0:
+        return 0.0
+    dx = min(cx, max(0.0, width - cx)) / width
+    dy = min(cy, max(0.0, height - cy)) / height
+    return max(0.0, min(dx, dy))
+
+
+def pilih_deteksi_handoff(
+    detections: list[MarkerDeteksi],
+    active_cam_index: int | None,
+    last_seen: MarkerDeteksi | None,
+    now: float,
+) -> tuple[MarkerDeteksi | None, int | None, str]:
+    if detections:
+        def skor(det: MarkerDeteksi) -> float:
+            nilai = det.edge_margin
+            if active_cam_index is not None and det.cam_index == active_cam_index:
+                nilai += HANDOFF_BIAS
+            return nilai
+
+        terbaik = max(detections, key=skor)
+        handoff_info = ""
+        if active_cam_index is not None and active_cam_index != terbaik.cam_index:
+            handoff_info = f"HANDOFF cam_{active_cam_index + 1:02d} -> {terbaik.cam_label}"
+            print(f"[{handoff_info}] ({terbaik.x:.1f}, {terbaik.y:.1f})")
+        return terbaik, terbaik.cam_index, handoff_info
+
+    if last_seen is not None and (now - last_seen.timestamp) <= MARKER_HOLD_SEC:
+        held = MarkerDeteksi(
+            cam_index=last_seen.cam_index,
+            cam_label=f"{last_seen.cam_label}(HOLD)",
+            x=last_seen.x,
+            y=last_seen.y,
+            heading=last_seen.heading,
+            edge_margin=last_seen.edge_margin,
+            timestamp=last_seen.timestamp,
+            frame_height=last_seen.frame_height,
+        )
+        return held, active_cam_index, "HOLD transisi kamera"
+
+    return None, None, ""
 
 
 def bottom_left_coordinates(
@@ -111,6 +185,18 @@ def parse_args() -> argparse.Namespace:
         help="Indeks webcam (0, 1, ...) atau URL IP Webcam (default: http://10.132.200.40:8080/video).",
     )
     parser.add_argument(
+        "--cameras",
+        nargs="+",
+        default=None,
+        help="Daftar kamera tambahan/multi-kamera (indeks atau URL), pisahkan dengan spasi.",
+    )
+    parser.add_argument(
+        "--offsets",
+        nargs="*",
+        default=[],
+        help="Offset koordinat global per kamera dalam format dx,dy (contoh: 0,0 640,0).",
+    )
+    parser.add_argument(
         "--rotate",
         default="none",
         choices=("none", "cw90", "ccw90", "180"),
@@ -162,20 +248,30 @@ def main() -> int:
     detector = aruco.ArucoDetector(dictionary, aruco.DetectorParameters())
     print("dictionary_id:", dictionary_id)
 
-    camera_source: int | str = (
-        int(args.camera) if args.camera.isdigit() else args.camera
-    )
-    print("Membuka sumber kamera:", camera_source)
-    camera = cv2.VideoCapture(camera_source)
-    if isinstance(camera_source, int):
-        camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1024)
-    if not camera.isOpened():
-        camera.release()
-        print(
-            f"Tidak dapat membuka kamera dengan sumber {camera_source}.",
-            file=sys.stderr,
-        )
+    raw_sources = args.cameras if args.cameras else [args.camera]
+    camera_sources = [parse_camera_source(src) for src in raw_sources]
+    try:
+        cam_offsets = parse_offsets(args.offsets, len(camera_sources))
+    except ValueError as err:
+        print(str(err), file=sys.stderr)
         return 1
+
+    captures: list[tuple[int, str, cv2.VideoCapture]] = []
+    for idx, src in enumerate(camera_sources):
+        cam_label = CAMERA_ID if idx == 0 else f"cam_{idx + 1:02d}"
+        print("Membuka sumber kamera:", src)
+        cap = cv2.VideoCapture(src)
+        if isinstance(src, int):
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1024)
+        if not cap.isOpened():
+            for _, _, opened in captures:
+                opened.release()
+            print(
+                f"Tidak dapat membuka kamera dengan sumber {src}.",
+                file=sys.stderr,
+            )
+            return 1
+        captures.append((idx, cam_label, cap))
 
     window_name = "Deteksi ArUco - tekan q untuk keluar"
     click_position: tuple[int, int] | None = None
@@ -187,7 +283,9 @@ def main() -> int:
     approach_turn_steps = 0
     last_target_distance: float | None = None
     last_turn_direction: str | None = None
-    last_seen_marker: tuple[float, float, float, float] | None = None
+    last_seen_marker: MarkerDeteksi | None = None
+    active_cam_index: int | None = None
+    last_handoff_text = ""
     alignment_status = "Klik kiri pada target atau pilih kamar untuk mengarahkan robot."
     max_alignment_steps = 100
     alignment_tolerance = 5
@@ -203,7 +301,8 @@ def main() -> int:
     try:
         control_window = tk.Tk()
     except tk.TclError as error:
-        camera.release()
+        for _, _, cap in captures:
+            cap.release()
         print(f"Tidak dapat membuka GUI kontrol: {error}", file=sys.stderr)
         return 1
 
@@ -311,21 +410,68 @@ def main() -> int:
             max_forward_steps = parameter_vars["max_forward_steps"].get()
             stop_distance_px = parameter_vars["stop_distance_px"].get()
 
-            success, frame = camera.read()
-            if not success:
-                print("Gagal membaca frame dari kamera.", file=sys.stderr)
-                return 1
-
-            if args.rotate == "cw90":
-                frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-            elif args.rotate == "ccw90":
-                frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-            elif args.rotate == "180":
-                frame = cv2.rotate(frame, cv2.ROTATE_180)
-
             now = time.monotonic()
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            corners, marker_ids, _ = detector.detectMarkers(gray)
+            cam_entries: list[tuple[int, str, np.ndarray, list[int]]] = []
+            detections: list[MarkerDeteksi] = []
+
+            for cam_idx, cam_label, cap in captures:
+                success, frame = cap.read()
+                if not success:
+                    print("Gagal membaca frame dari kamera.", file=sys.stderr)
+                    return 1
+
+                if args.rotate == "cw90":
+                    frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+                elif args.rotate == "ccw90":
+                    frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                elif args.rotate == "180":
+                    frame = cv2.rotate(frame, cv2.ROTATE_180)
+
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                corners, marker_ids, _ = detector.detectMarkers(gray)
+                frame_height, frame_width = frame.shape[:2]
+                off_x, off_y = cam_offsets[cam_idx]
+                ids_found: list[int] = []
+
+                if marker_ids is not None:
+                    aruco.drawDetectedMarkers(frame, corners, marker_ids)
+                    ids = marker_ids.flatten()
+                    ids_found = [int(m) for m in ids]
+
+                    for index, marker_id in enumerate(ids):
+                        if int(marker_id) != 0:
+                            continue
+
+                        center_x, center_y = corners[index][0].mean(axis=0)
+                        heading = marker_heading_degrees(corners[index][0])
+                        margin = hitung_edge_margin(
+                            float(center_x), float(center_y), frame_width, frame_height
+                        )
+                        detections.append(
+                            MarkerDeteksi(
+                                cam_index=cam_idx,
+                                cam_label=cam_label,
+                                x=float(center_x) + off_x,
+                                y=float(center_y) + off_y,
+                                heading=heading,
+                                edge_margin=margin,
+                                timestamp=now,
+                                frame_height=frame_height,
+                            )
+                        )
+                        break
+
+                cam_entries.append((cam_idx, cam_label, frame, ids_found))
+
+            chosen_det, active_cam_index, handoff_msg = pilih_deteksi_handoff(
+                detections, active_cam_index, last_seen_marker, now
+            )
+            if detections:
+                last_seen_marker = chosen_det
+            if handoff_msg.startswith("HANDOFF"):
+                last_handoff_text = handoff_msg
+
+            frame = np.hstack([item[2] for item in cam_entries])
             frame_height, frame_width = frame.shape[:2]
 
             origin_x = 0
@@ -374,71 +520,49 @@ def main() -> int:
                 1,
             )
 
-            raw_marker: tuple[float, float, float] | None = None
-            if marker_ids is not None:
-                aruco.drawDetectedMarkers(frame, corners, marker_ids)
-                ids = marker_ids.flatten()
-                ids_text = ", ".join(str(marker_id) for marker_id in ids)
+            x_cursor = 0
+            for cam_idx, cam_label, sub_frame, ids_found in cam_entries:
+                is_act = cam_idx == active_cam_index
+                if ids_found:
+                    ids_text = ", ".join(str(marker_id) for marker_id in ids_found)
+                    label_status = f"[{cam_label}{' AKTIF' if is_act else ''}] Marker terdeteksi: {ids_text}"
+                    color_status = (0, 255, 0) if is_act else (180, 220, 180)
+                else:
+                    label_status = f"[{cam_label}] Marker tidak terdeteksi"
+                    color_status = (0, 0, 255)
                 cv2.putText(
                     frame,
-                    f"[{CAMERA_ID}] Marker terdeteksi: {ids_text}",
-                    (10, 30),
+                    label_status,
+                    (x_cursor + 10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
-                    (0, 255, 0),
+                    color_status,
                     2,
                 )
+                x_cursor += sub_frame.shape[1]
 
-                for index, marker_id in enumerate(ids):
-                    if marker_id != 0:
-                        continue
-
-                    center_x, center_y = corners[index][0].mean(axis=0)
-                    heading = marker_heading_degrees(corners[index][0])
-                    raw_marker = (float(center_x), float(center_y), float(heading))
-                    last_seen_marker = (
-                        float(center_x),
-                        float(center_y),
-                        float(heading),
-                        now,
-                    )
-                    break
-            else:
-                cv2.putText(
-                    frame,
-                    f"[{CAMERA_ID}] Marker tidak terdeteksi",
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 0, 255),
-                    2,
-                )
-
-            marker_zero: tuple[float, float, float] | None = None
-            if raw_marker is not None:
-                marker_zero = raw_marker
-            elif (
-                last_seen_marker is not None
-                and (now - last_seen_marker[3]) <= MARKER_HOLD_SEC
-            ):
+            marker_zero: tuple[float, float, float, str, int] | None = None
+            if chosen_det is not None:
                 marker_zero = (
-                    last_seen_marker[0],
-                    last_seen_marker[1],
-                    last_seen_marker[2],
+                    chosen_det.x,
+                    chosen_det.y,
+                    chosen_det.heading,
+                    chosen_det.cam_label,
+                    chosen_det.frame_height,
                 )
 
             if marker_zero is not None:
-                center_x, center_y, heading = marker_zero
+                center_x, center_y, heading, src_cam_label, ref_h = marker_zero
                 x_coord, y_coord = bottom_left_coordinates(
-                    center_x + GLOBAL_OFFSET_X,
-                    center_y + GLOBAL_OFFSET_Y,
-                    frame_height,
+                    center_x,
+                    center_y,
+                    ref_h,
                 )
                 center_on_frame = (round(center_x), round(center_y))
                 cv2.circle(frame, center_on_frame, 5, (0, 0, 255), -1)
                 cv2.putText(
                     frame,
-                    f"ID 0: ({x_coord}, {y_coord}) px",
+                    f"ID 0 ({src_cam_label}): ({x_coord}, {y_coord}) px",
                     (10, 60),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
@@ -455,8 +579,19 @@ def main() -> int:
                     2,
                 )
 
+            if last_handoff_text:
+                cv2.putText(
+                    frame,
+                    last_handoff_text,
+                    (10, 295),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    (255, 200, 0),
+                    2,
+                )
+
             if marker_zero is not None and click_position is not None:
-                marker_x, marker_y, _ = marker_zero
+                marker_x, marker_y, _, _, _ = marker_zero
                 last_target_distance = math.hypot(
                     click_position[0] - marker_x,
                     click_position[1] - marker_y,
@@ -476,7 +611,7 @@ def main() -> int:
                     alignment_active = False
                     alignment_status = "Titik target tidak tersedia; robot tidak bergerak."
                 else:
-                    marker_x, marker_y, _ = marker_zero
+                    marker_x, marker_y, _, _, _ = marker_zero
                     initial_distance = math.hypot(
                         click_position[0] - marker_x,
                         click_position[1] - marker_y,
@@ -533,9 +668,9 @@ def main() -> int:
                         else "Titik target tidak tersedia; koreksi arah dihentikan."
                     )
                 else:
-                    marker_x, marker_y, marker_heading = marker_zero
-                    marker_y_bottom = frame_height - 1 - marker_y
-                    target_y_bottom = frame_height - 1 - click_position[1]
+                    marker_x, marker_y, marker_heading, _, ref_h = marker_zero
+                    marker_y_bottom = ref_h - 1 - marker_y
+                    target_y_bottom = ref_h - 1 - click_position[1]
                     turn_error = robot_heading_error_degrees(
                         marker_heading,
                         marker_x,
@@ -583,7 +718,7 @@ def main() -> int:
                         else "Titik target tidak tersedia; gerak maju dihentikan."
                     )
                 else:
-                    marker_x, marker_y, marker_heading = marker_zero
+                    marker_x, marker_y, marker_heading, _, ref_h = marker_zero
                     approach_distance = math.hypot(
                         click_position[0] - marker_x,
                         click_position[1] - marker_y,
@@ -604,8 +739,8 @@ def main() -> int:
                         )
                     else:
                         target_x, target_y = click_position
-                        marker_y_bottom = frame_height - 1 - marker_y
-                        target_y_bottom = frame_height - 1 - target_y
+                        marker_y_bottom = ref_h - 1 - marker_y
+                        target_y_bottom = ref_h - 1 - target_y
                         _, _, target_from_marker_angle = distance_and_angles(
                             marker_x,
                             marker_y_bottom,
@@ -664,8 +799,9 @@ def main() -> int:
 
             if click_position is not None:
                 click_x, click_y = click_position
+                ref_h = marker_zero[4] if marker_zero is not None else frame_height
                 click_x_coord, click_y_coord = bottom_left_coordinates(
-                    click_x, click_y, frame_height
+                    click_x, click_y, ref_h
                 )
                 cv2.circle(frame, click_position, 6, (0, 255, 255), -1)
                 cv2.putText(
@@ -679,14 +815,14 @@ def main() -> int:
                 )
 
                 if marker_zero is not None:
-                    marker_x, marker_y, marker_heading = marker_zero
-                    marker_y_bottom = frame_height - 1 - marker_y
+                    marker_x, marker_y, marker_heading, _, ref_h = marker_zero
+                    marker_y_bottom = ref_h - 1 - marker_y
                     distance, angle, directed_angle = distance_and_angles(
                         marker_x,
                         marker_y_bottom,
                         marker_heading,
                         click_x,
-                        frame_height - 1 - click_y,
+                        ref_h - 1 - click_y,
                     )
                     cv2.line(
                         frame,
@@ -767,7 +903,8 @@ def main() -> int:
                 break
     finally:
         robot.stop()
-        camera.release()
+        for _, _, cap in captures:
+            cap.release()
         cv2.destroyAllWindows()
         control_window.destroy()
 
