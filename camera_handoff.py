@@ -231,7 +231,7 @@ class MultiCameraTracker:
                         (mid, gx, gy, heading, cam_label, frame_height)
                     )
 
-                    if mid == 0:
+                    if mid == 9:
                         margin = hitung_edge_margin(
                             float(center_x), float(center_y), frame_width, frame_height
                         )
